@@ -23,12 +23,21 @@ import org.tomlj.TomlParseResult;
 import org.tomlj.TomlTable;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.io.OutputStream;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -43,6 +52,9 @@ import org.slf4j.LoggerFactory;
 /// Ruyi-backed image catalog service.
 @NotNullByDefault
 public final class RuyiImageCatalogService implements ImageCatalogService {
+    /// Prefix of local import staging directories inside a download version.
+    static final String IMPORT_STAGING_DIRECTORY_PREFIX = ".import-staging-";
+
     /// Logger for image catalog operations.
     private static final Logger LOGGER = LoggerFactory.getLogger(RuyiImageCatalogService.class);
 
@@ -72,6 +84,9 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
 
     /// Cached catalog snapshot read from repository metadata.
     private @Nullable ImageCatalog cachedCatalog;
+
+    /// Cached catalog containing every repository declaration, or null when not loaded.
+    private @Nullable ImageCatalog declaredCatalog;
 
     /// Creates the catalog service.
     ///
@@ -123,39 +138,133 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
             return catalog;
         }
 
-        catalog = loadImages();
+        catalog = loadImages(true);
         cachedCatalog = catalog;
         return catalog;
+    }
+
+    /// Lists every declared image from each repository without cross-repository de-duplication.
+    ///
+    /// @return every declared image.
+    /// @throws IOException when local metadata cannot be read.
+    @Override
+    public synchronized @Unmodifiable List<ImageEntry> declaredImages() throws IOException {
+        @Nullable ImageCatalog catalog = declaredCatalog;
+        if (catalog == null) {
+            catalog = loadImages(false);
+            declaredCatalog = catalog;
+        }
+        return catalog.images();
+    }
+
+    /// Reads current declarations from the owning repository without invalidating other cached images.
+    @Override
+    public @Unmodifiable List<ImageEntry> freshPackageDeclarations(String repoId, String category, String name)
+            throws IOException {
+        Path cache = directories.cacheDirectory();
+        if (!ImageCacheService.isSafeComponent(cache, repoId) || !ImageCacheService.isSafeComponent(cache, category)
+                || !ImageCacheService.isSafeComponent(cache, name)) {
+            return List.of();
+        }
+        Path requestedRepo = cache.getFileSystem().getPath(repoId);
+        Path requestedCategory = requestedRepo.resolve(category);
+        Path requestedPackage = requestedCategory.resolve(name);
+        ArrayList<ImageEntry> result = new ArrayList<>();
+        for (RuyiRepositoryEntry entry : repositoryStore.readActiveEntries()) {
+            Path repo = cache.getFileSystem().getPath(entry.id());
+            if (!matchesCachePath(requestedRepo, repo) || !directoryExists(repositoryStore.resolveRoot(entry))) {
+                continue;
+            }
+            RuyiRepositoryMetadata metadata = repositoryStore.readMetadata(entry);
+            @Nullable Path packages = resolvePackageRoot(metadata.root());
+            if (packages == null) {
+                continue;
+            }
+            Path combos = repo.resolve("image-combo");
+            if (matchesCachePath(requestedCategory, combos)) {
+                DirectoryStream.Filter<Path> selected = path -> matchesCachePath(requestedPackage, combos.resolve(comboName(path)));
+                for (ImageEntry image : readRepositoryImages(metadata, selected)) {
+                    if ("image-combo".equals(image.category()) && matchesCachePath(requestedPackage, combos.resolve(image.name()))) {
+                        result.add(image);
+                    }
+                }
+                continue;
+            }
+            try (var categories = Files.newDirectoryStream(packages)) {
+                for (Path categoryPath : categories) {
+                    Path actualCategory = repo.resolve(categoryPath.getFileName().toString());
+                    if (!matchesCachePath(requestedCategory, actualCategory) || !directoryExists(categoryPath)) {
+                        continue;
+                    }
+                    try (var matches = Files.newDirectoryStream(categoryPath)) {
+                        for (Path match : matches) {
+                            if (matchesCachePath(requestedPackage, actualCategory.resolve(match.getFileName().toString())) && directoryExists(match)) {
+                                readPackage(metadata, categoryPath.getFileName().toString(), match, readDeviceIds(metadata.root()),
+                                        readRepoMessages(metadata.root().resolve("messages.toml")), result);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    /// Resolves metadata spelling against the physical package directories in the cache.
+    private boolean matchesCachePath(Path requested, Path candidate) throws IOException {
+        if (requested.toString().equals(candidate.toString())) {
+            return true;
+        }
+        if (!ImageCacheService.aliasKey(requested.toString()).equals(ImageCacheService.aliasKey(candidate.toString()))) {
+            return false;
+        }
+        for (String tree : List.of("downloads", "artifacts", "imports")) {
+            Path root = directories.cacheDirectory().resolve(tree);
+            if (ImageCacheService.isSamePhysicalDirectory(root.resolve(requested), root.resolve(candidate))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Only a missing path or a non-directory can be treated as an absent metadata directory.
+    private static boolean directoryExists(Path path) throws IOException {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class).isDirectory();
+        } catch (NoSuchFileException _) {
+            return false;
+        }
     }
 
     /// Invalidates the in-memory image catalog cache.
     @Override
     public synchronized void invalidateCache() {
         cachedCatalog = null;
+        declaredCatalog = null;
         LOGGER.info("Image catalog cache invalidated.");
     }
 
     /// Loads images from repository metadata.
     ///
+    /// @param deduplicate whether images declared by several repositories collapse to one entry.
     /// @return loaded image catalog.
     /// @throws IOException when local metadata cannot be read.
-    private ImageCatalog loadImages() throws IOException {
+    private ImageCatalog loadImages(boolean deduplicate) throws IOException {
         LOGGER.info("Listing image catalog.");
         ArrayList<ImageEntry> images = new ArrayList<>();
-        HashSet<String> seenPackages = new HashSet<>();
+        HashSet<List<String>> seenPackages = new HashSet<>();
 
         for (RuyiRepositoryEntry entry : repositoryStore.readActiveEntries()) {
             Path root = repositoryStore.resolveRoot(entry);
-            if (!Files.isDirectory(root)) {
+            if (!directoryExists(root)) {
                 LOGGER.atInfo().log(() -> "Skipping repository without local root. id=" + entry.id() + ", root=" + root);
                 continue;
             }
 
             RuyiRepositoryMetadata metadata = repositoryStore.readMetadata(entry);
             int beforeCount = images.size();
-            for (ImageEntry image : readRepositoryImages(metadata)) {
-                String key = image.category() + "/" + image.name() + "(" + image.version() + ")";
-                if (seenPackages.add(key)) {
+            for (ImageEntry image : readRepositoryImages(metadata, null)) {
+                if (!deduplicate || seenPackages.add(List.of(image.category(), image.name(), image.version()))) {
                     images.add(image);
                 }
             }
@@ -176,11 +285,72 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
     /// @throws IOException when the download directory cannot be prepared.
     @Override
     public Path downloadImage(ImageEntry image, ProgressReporter reporter) throws IOException {
-        Path directory = downloadDirectory(image);
-        Files.createDirectories(directory);
-        try (var channel = FileChannel.open(directory.resolveSibling(directory.getFileName() + ".lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-             var lock = lockCache(channel)) {
-            return downloadAndMaterialize(image, reporter);
+        return withDownloadedImage(image, reporter, result -> result);
+    }
+
+    /// Reports support for holding a version lock across download and the caller's action.
+    ///
+    /// @return true because this catalog can keep a cache lease for the entire action.
+    @Override
+    public boolean supportsCacheLease() {
+        return true;
+    }
+
+    /// Returns the cache root that uses the standard per-version lock layout.
+    ///
+    /// @return application cache root.
+    @Override
+    public Path cacheDirectory() {
+        return directories.cacheDirectory();
+    }
+
+    /// Holds the version lock from the start of the download until the action returns.
+    ///
+    /// @param image image metadata.
+    /// @param reporter progress reporter.
+    /// @param action action to perform with the materialized image.
+    /// @param <T> action result type.
+    /// @return action result.
+    /// @throws IOException when the lock, download, materialization, or action fails.
+    @Override
+    public <T> T withDownloadedImage(
+            ImageEntry image,
+            ProgressReporter reporter,
+            ImageAccess<T> action) throws IOException {
+        CacheRootIdentity root = new CacheRootIdentity(physicalCacheRoot());
+        Path directory = downloadDirectory(root.path(), image);
+        try (var leases = CacheInputLeases.acquire(root, versionLock(directory), cacheInputs(directory, image, List.of()))) {
+            Path artifact = downloadAndMaterialize(image, leases, reporter);
+            root.verify();
+            T result = action.run(artifact);
+            root.verify();
+            return result;
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
+    /// Lists manual inputs followed by existing archives that the downloader may reuse.
+    private static List<Path> cacheInputs(Path directory, ImageEntry image, List<Path> manualInputs) {
+        ArrayList<Path> inputs = new ArrayList<>(manualInputs);
+        for (RuyiDistfile file : image.distfiles()) {
+            Path archive = directory.resolve(file.name());
+            if (Files.isRegularFile(archive)) {
+                inputs.add(archive);
+            }
+        }
+        return inputs;
+    }
+
+    /// Returns the compatibility lock used by one download version.
+    private static Path versionLock(Path directory) {
+        return directory.resolveSibling(directory.getFileName() + ".lock");
+    }
+
+    /// Prepares and checks the version directory under the captured cache root.
+    private static void prepareDownloadDirectory(CacheRootIdentity root, Path directory) throws IOException {
+        try (var bound = CacheTreeRemoval.bindDownloadVersion(root.path(), root.path().relativize(directory), root.identity())) {
+            bound.verifyIdentity();
         }
     }
 
@@ -199,35 +369,42 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
                 }
             }
         }
-        Path directory = downloadDirectory(image);
-        Files.createDirectories(directory);
-        try (var channel = FileChannel.open(directory.resolveSibling(directory.getFileName() + ".lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-             var lock = lockCache(channel)) {
+        CacheRootIdentity rootIdentity = new CacheRootIdentity(physicalCacheRoot());
+        Path root = rootIdentity.path();
+        Path directory = downloadDirectory(root, image);
+        try (var leases = CacheInputLeases.acquire(rootIdentity, versionLock(directory), cacheInputs(directory, image, sources))) {
+            prepareDownloadDirectory(rootIdentity, directory);
             Set<RuyiDistfile> imported = new HashSet<>();
-            for (Path source : sources) {
-                imported.addAll(importLocalFile(image, source, directory, reporter));
+            for (Path source : leases.inputs().subList(0, sources.size())) {
+                rootIdentity.verify();
+                imported.addAll(importLocalFile(image, source, rootIdentity, directory, reporter));
             }
             List<RuyiDistfile> missing = new ArrayList<>();
             List<Path> verifiedFiles = new ArrayList<>();
             for (RuyiDistfile file : image.distfiles()) {
                 DistfileIntegrity.checkInterrupted();
+                rootIdentity.verify();
                 Path cached = directory.resolve(file.name());
+                Path verified = Files.isRegularFile(cached) ? leases.verifiedInput(cached) : cached;
                 if (imported.contains(file)
-                        || (DistfileIntegrity.hasSupportedChecksum(file) && DistfileIntegrity.verify(cached, file))) {
-                    verifiedFiles.add(cached);
+                        || (DistfileIntegrity.hasSupportedChecksum(file) && DistfileIntegrity.verify(verified, file))) {
+                    verifiedFiles.add(verified);
                 } else if (allowDownload) {
                     if (!DistfileIntegrity.hasSupportedChecksum(file)) {
                         throw new IOException(SdkMessages.get("core.download.noSupportedChecksum", file.name()));
                     }
-                    verifiedFiles.add(downloader.download(file, directory, reporter));
+                    verifiedFiles.add(downloadVerifiedDistfile(file, directory, image.distfiles(), leases, reporter));
                 } else {
+                    if (file.fetchRestricted()) {
+                        RuyiDistfileDownloader.relocateStaging(directory, file, image.distfiles());
+                    }
                     missing.add(file);
                 }
             }
             if (!missing.isEmpty()) {
                 return List.copyOf(missing);
             }
-            Path prepared = materialize(image, verifiedFiles, reporter);
+            Path prepared = materialize(image, rootIdentity, verifiedFiles, reporter);
             for (String relative : image.partitionMap().values()) {
                 Path partition = Files.isDirectory(prepared) ? prepared.resolve(relative) : prepared;
                 if (Files.size(partition) == 0) {
@@ -235,36 +412,34 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
                 }
             }
             DistfileIntegrity.checkInterrupted();
+            rootIdentity.verify();
             return List.of();
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
         }
-    }
-
-    /// Acquires an exclusive cache lock, failing rather than racing another operation.
-    private static FileLock lockCache(FileChannel channel) throws IOException {
-        try {
-            @Nullable FileLock lock = channel.tryLock();
-            if (lock != null) {
-                return lock;
-            }
-        } catch (OverlappingFileLockException e) {
-            throw new IOException(SdkMessages.get("core.local.cacheBusy"), e);
-        }
-        throw new IOException(SdkMessages.get("core.local.cacheBusy"));
     }
 
     /// Copies into isolated staging before identifying and publishing matching cache entries.
-    private static @Unmodifiable List<RuyiDistfile> importLocalFile(
-            ImageEntry image, Path source, Path directory, ProgressReporter reporter) throws IOException {
+    ///
+    /// The caller holds the version lock through archive verification and publication.
+    private @Unmodifiable List<RuyiDistfile> importLocalFile(
+            ImageEntry image, Path source, CacheRootIdentity rootIdentity, Path directory, ProgressReporter reporter)
+            throws IOException {
+        rootIdentity.verify();
         long size = Files.size(source);
         if (size == 0 || image.distfiles().stream().noneMatch(file ->
                 DistfileIntegrity.hasSupportedChecksum(file)
                         && (file.sizeBytes() == null || file.sizeBytes() == size))) {
             throw new IOException(SdkMessages.get("core.local.noMatch", source));
         }
-        Path staging = Files.createTempFile(directory, ".import-", ".tmp");
-        try {
+        // Stage under the version so publication cannot turn into a cross-filesystem copy.
+        Path stagingDirectory = Files.createTempDirectory(directory, IMPORT_STAGING_DIRECTORY_PREFIX);
+        Path staging = stagingDirectory.resolve("source");
+        Path publication = stagingDirectory.resolve("publication");
+        try (Cleanup _ = () -> deleteImportWork(rootIdentity, stagingDirectory);
+             Cleanup _ = () -> deleteImportWork(rootIdentity, staging)) {
             DistfileIntegrity.Fingerprint fingerprint;
-            try (var output = Files.newOutputStream(staging)) {
+            try (var output = openPrivateImportFile(staging)) {
                 fingerprint = DistfileIntegrity.read(source, output, reporter, image.distfiles());
             }
             @Unmodifiable List<RuyiDistfile> matches = image.distfiles().stream()
@@ -274,48 +449,154 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
                 throw new IOException(SdkMessages.get("core.local.noMatch", source));
             }
             for (int i = 0; i < matches.size(); i++) {
+                rootIdentity.verify();
                 RuyiDistfile file = matches.get(i);
                 DistfileIntegrity.checkInterrupted();
                 Path target = directory.resolve(file.name());
-                if (Files.exists(target)) {
-                    if (!DistfileIntegrity.verify(target, file)) {
-                        throw new IOException(SdkMessages.get("core.local.cacheConflict", target));
-                    }
+                RuyiDistfileDownloader.relocateStaging(directory, file, image.distfiles());
+                if (hasVerifiedImport(target, file)) {
                     continue;
                 }
                 if (i == matches.size() - 1) {
-                    Files.move(staging, target);
+                    publishLocalImport(staging, target, file);
                     continue;
                 }
-                Path publication = Files.createTempFile(directory, ".import-", ".tmp");
-                try {
-                    try (var output = Files.newOutputStream(publication)) {
+                try (Cleanup _ = () -> deleteImportWork(rootIdentity, publication)) {
+                    try (var output = openPrivateImportFile(publication)) {
                         var copied = DistfileIntegrity.read(staging, output, reporter, List.of(file));
                         if (!DistfileIntegrity.matches(copied, file)) {
                             throw new IOException(SdkMessages.get("core.local.changed", source));
                         }
                     }
                     DistfileIntegrity.checkInterrupted();
-                    Files.move(publication, target);
-                } finally {
-                    Files.deleteIfExists(publication);
+                    rootIdentity.verify();
+                    publishLocalImport(publication, target, file);
                 }
             }
             return matches;
-        } finally {
-            Files.deleteIfExists(staging);
         }
     }
 
+    /// Removes staged import work only while the original root is still named.
+    private static void deleteImportWork(CacheRootIdentity root, Path path) throws IOException {
+        root.verify();
+        Files.deleteIfExists(path);
+    }
+
+    /// Creates a staged import file with owner-only permissions where POSIX permissions are supported.
+    private static OutputStream openPrivateImportFile(Path path) throws IOException {
+        if (Files.getFileStore(path.getParent()).supportsFileAttributeView(PosixFileAttributeView.class)) {
+            var permissions = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
+            return Channels.newOutputStream(FileChannel.open(path,
+                    Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), permissions));
+        }
+        return Files.newOutputStream(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+    }
+
+    /// Cleans up a staging entry while preserving the primary operation's exception.
+    @NotNullByDefault
+    @FunctionalInterface
+    private interface Cleanup extends AutoCloseable {
+        @Override
+        void close() throws IOException;
+    }
+
+    /// Checks an existing destination without overwriting conflicting content.
+    ///
+    /// @param target destination archive.
+    /// @param file expected archive declaration.
+    /// @return whether a matching file is already cached.
+    /// @throws IOException when the destination exists with conflicting content.
+    private static boolean hasVerifiedImport(Path target, RuyiDistfile file) throws IOException {
+        if (Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        if (!DistfileIntegrity.verify(target, file)) {
+            throw new IOException(SdkMessages.get("core.local.cacheConflict", target));
+        }
+        return true;
+    }
+
+    /// Publishes a verified archive without replacing an existing destination.
+    ///
+    /// A hard link exposes the complete file in one operation. When the storage cannot create hard
+    /// links (for example exFAT on Linux), a same-volume move without replacement publishes the
+    /// staged archive instead, so local imports remain available without copying the data and
+    /// without overwriting an existing destination.
+    ///
+    /// @param staged verified archive on the destination filesystem.
+    /// @param target final archive path.
+    /// @param file expected archive declaration.
+    /// @throws IOException when publication is unsupported or a conflicting archive already exists.
+    static void publishLocalImport(Path staged, Path target, RuyiDistfile file) throws IOException {
+        try {
+            Files.createLink(target, staged);
+        } catch (FileAlreadyExistsException occupied) {
+            if (!hasVerifiedImport(target, file)) {
+                throw occupied;
+            }
+        } catch (IOException | UnsupportedOperationException linkFailure) {
+            // Some file systems do not support hard links.
+            // The fallback must publish without replacing a concurrently created archive.
+            if (!publishWithoutReplacing(staged, target, file, linkFailure)) {
+                throw new IOException("Cannot publish local archive without replacing an existing file: " + target,
+                        linkFailure);
+            }
+        }
+    }
+
+    /// Publishes a staged archive without replacing an existing file.
+    ///
+    /// @param staged verified archive on the destination filesystem.
+    /// @param target final archive path.
+    /// @param file expected archive declaration.
+    /// @param failure original hard-link failure to report when the move is unsupported.
+    /// @return whether an archive is available at the destination.
+    /// @throws IOException when the archive cannot be moved or the destination holds other content.
+    static boolean publishWithoutReplacing(Path staged, Path target, RuyiDistfile file, Throwable failure)
+            throws IOException {
+        @Nullable Path parent = target.getParent();
+        if (parent == null
+                || staged.getFileSystem() != FileSystems.getDefault()
+                || target.getFileSystem() != FileSystems.getDefault()) {
+            return false;
+        }
+        try {
+            if (!Files.getFileStore(staged).equals(Files.getFileStore(parent))) {
+                return false;
+            }
+        } catch (IOException storeFailure) {
+            storeFailure.addSuppressed(failure);
+            throw storeFailure;
+        }
+        if (!Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) {
+            return hasVerifiedImport(target, file);
+        }
+        try {
+            CacheTreeRemoval.moveWithoutReplacing(staged, target);
+        } catch (FileAlreadyExistsException occupied) {
+            if (!hasVerifiedImport(target, file)) {
+                throw occupied;
+            }
+        } catch (IOException moveFailure) {
+            moveFailure.addSuppressed(failure);
+            throw moveFailure;
+        }
+        return true;
+    }
+
     /// Downloads and materializes an image while the caller holds its cache lock.
-    private Path downloadAndMaterialize(ImageEntry image, ProgressReporter reporter) throws IOException {
+    private Path downloadAndMaterialize(ImageEntry image, CacheInputLeases leases, ProgressReporter reporter)
+            throws IOException {
+        CacheRootIdentity rootIdentity = leases.root();
+        Path root = rootIdentity.path();
         if (image.distfiles().isEmpty()) {
             LOGGER.atWarn().log(() -> "Image has no distfiles. atom=" + image.atom());
             throw new IOException(SdkMessages.get("core.download.imageNoDistfiles", image.atom()));
         }
 
-        Path downloadDirectory = downloadDirectory(image);
-        Files.createDirectories(downloadDirectory);
+        Path downloadDirectory = downloadDirectory(root, image);
+        prepareDownloadDirectory(rootIdentity, downloadDirectory);
         LOGGER.atInfo().log(() -> "Downloading image. atom="
                 + image.atom()
                 + ", distfiles="
@@ -330,27 +611,43 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
         int itemIndex = 0;
         for (RuyiDistfile distfile : image.distfiles()) {
             itemIndex++;
-            downloadedDistfiles.add(downloader.download(
-                    distfile,
-                    downloadDirectory,
+            downloadedDistfiles.add(downloadVerifiedDistfile(distfile, downloadDirectory, image.distfiles(), leases,
                     ImageProgressAggregator.wrap(reporter, completedBytes, declaredBytes, itemIndex, itemCount)));
             @Nullable Long sizeBytes = distfile.sizeBytes();
             if (sizeBytes != null && sizeBytes > 0L) {
                 completedBytes += sizeBytes;
             }
         }
-        return materialize(image, downloadedDistfiles, reporter);
+        return materialize(image, rootIdentity, downloadedDistfiles, reporter);
+    }
+
+    /// Resolves the verified archive while preserving the original cached input across progress callbacks.
+    private Path downloadVerifiedDistfile(RuyiDistfile file, Path directory, List<RuyiDistfile> archives,
+            CacheInputLeases leases, ProgressReporter reporter) throws IOException {
+        leases.root().verify();
+        Path archive = directory.resolve(file.name());
+        @Nullable Path original = Files.isRegularFile(archive) ? leases.verifiedInput(archive) : null;
+        Path downloaded = downloader.downloadManaged(file, directory, leases.root(), archives, reporter);
+        Path verified = leases.verifiedInput(downloaded);
+        boolean changed = original == null || !original.toString().equals(verified.toString());
+        if (changed && (Files.isSymbolicLink(downloaded)
+                || (original != null && !DistfileIntegrity.verify(verified, file)))) {
+            throw new IOException("Cache input identity changed: " + downloaded);
+        }
+        return verified;
     }
 
     /// Prepares verified distfiles in declaration order while the image cache is locked.
-    private Path materialize(ImageEntry image, List<Path> downloadedDistfiles, ProgressReporter reporter) throws IOException {
-        Path artifactDirectory = directories.cacheDirectory()
+    private Path materialize(
+            ImageEntry image, CacheRootIdentity root, List<Path> downloadedDistfiles, ProgressReporter reporter)
+            throws IOException {
+        Path artifactDirectory = root.path()
                 .resolve("artifacts")
                 .resolve(image.repoId())
                 .resolve(image.category())
                 .resolve(image.name())
                 .resolve(image.version());
-        Path result = materializer.materialize(image, List.copyOf(downloadedDistfiles), artifactDirectory, reporter);
+        Path result = materializer.materializeLocked(image, List.copyOf(downloadedDistfiles), artifactDirectory, root, reporter);
         reporter.report(ProgressEvent.indeterminate("download", SdkMessages.get("core.download.imageComplete", image.atom())));
         LOGGER.atInfo().log(() -> "Image download completed. atom=" + image.atom() + ", artifact=" + result);
         return result;
@@ -401,8 +698,12 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
                     manualDownloadRequired = true;
                 }
 
-                Path partial = downloadDirectory.resolve(distfile.name() + ".part");
-                if (Files.isRegularFile(partial)) {
+                @Nullable Path partial = RuyiDistfileDownloader.partialPath(distfile, downloadDirectory, distfiles);
+                if (Files.notExists(partial, LinkOption.NOFOLLOW_LINKS)
+                        && !distfile.fetchRestricted() && DistfileIntegrity.hasSupportedChecksum(distfile)) {
+                    partial = RuyiDistfileDownloader.legacyPartialPath(distfile, downloadDirectory, distfiles);
+                }
+                if (partial != null && Files.isRegularFile(partial, LinkOption.NOFOLLOW_LINKS)) {
                     long partialBytes = Files.size(partial);
                     if (distfileSize == null || partialBytes <= distfileSize) {
                         cachedBytes += partialBytes;
@@ -447,7 +748,16 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
     /// @param image image entry.
     /// @return download cache directory.
     private Path downloadDirectory(ImageEntry image) {
-        return directories.cacheDirectory()
+        return downloadDirectory(directories.cacheDirectory(), image);
+    }
+
+    /// Resolves the download cache directory for one image below a given cache root.
+    ///
+    /// @param root cache root, normally the physical root captured for the operation.
+    /// @param image image entry.
+    /// @return download cache directory.
+    private static Path downloadDirectory(Path root, ImageEntry image) {
+        return root
                 .resolve("downloads")
                 .resolve(image.repoId())
                 .resolve(image.category())
@@ -455,12 +765,26 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
                 .resolve(image.version());
     }
 
+    /// Resolves the physical cache root once for a locked operation.
+    ///
+    /// Uses the same physical cache root for locks, downloads, and artifacts.
+    ///
+    /// @return physical cache root.
+    /// @throws IOException when the cache root cannot be created or resolved.
+    private Path physicalCacheRoot() throws IOException {
+        Path configured = directories.cacheDirectory();
+        Files.createDirectories(configured);
+        return configured.toRealPath();
+    }
+
     /// Reads all provisionable image manifests from one repository.
     ///
     /// @param metadata repository metadata.
+    /// @param onlyCombo filter on combo manifests, or null to resolve every combo.
     /// @return immutable image entries.
     /// @throws IOException when package manifests cannot be read.
-    private static @Unmodifiable List<ImageEntry> readRepositoryImages(RuyiRepositoryMetadata metadata) throws IOException {
+    private static @Unmodifiable List<ImageEntry> readRepositoryImages(
+            RuyiRepositoryMetadata metadata, DirectoryStream.@Nullable Filter<Path> onlyCombo) throws IOException {
         @Nullable Path packageRoot = resolvePackageRoot(metadata.root());
         if (packageRoot == null) {
             LOGGER.atInfo().log(() -> "Repository has no package metadata root. repo=" + metadata.id() + ", root=" + metadata.root());
@@ -477,13 +801,13 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
                 + ", deviceIds="
                 + deviceIds.size());
         ArrayList<ImageEntry> result = new ArrayList<>();
-        try (var categories = Files.newDirectoryStream(packageRoot, Files::isDirectory)) {
+        try (var categories = Files.newDirectoryStream(packageRoot, RuyiImageCatalogService::directoryExists)) {
             for (Path categoryPath : categories) {
                 readCategory(metadata, categoryPath, deviceIds, repoMessages, result);
             }
         }
         @Unmodifiable List<ImageEntry> packageImages = List.copyOf(result);
-        readImageCombos(metadata, deviceIds, packageImages, result);
+        readImageCombos(metadata, deviceIds, packageImages, result, onlyCombo);
         LOGGER.atInfo().log(() -> "Repository image manifests read. repo=" + metadata.id() + ", images=" + result.size());
         return List.copyOf(result);
     }
@@ -492,14 +816,14 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
     ///
     /// @param repositoryRoot repository root.
     /// @return package root, or null when no package root exists.
-    private static @Nullable Path resolvePackageRoot(Path repositoryRoot) {
+    private static @Nullable Path resolvePackageRoot(Path repositoryRoot) throws IOException {
         Path packages = repositoryRoot.resolve("packages");
-        if (Files.isDirectory(packages)) {
+        if (directoryExists(packages)) {
             return packages;
         }
 
         Path manifests = repositoryRoot.resolve("manifests");
-        return Files.isDirectory(manifests) ? manifests : null;
+        return directoryExists(manifests) ? manifests : null;
     }
 
     /// Reads known Ruyi device ids from repository entity metadata.
@@ -509,7 +833,7 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
     /// @throws IOException when device metadata cannot be read.
     private static @Unmodifiable List<String> readDeviceIds(Path repositoryRoot) throws IOException {
         Path deviceRoot = repositoryRoot.resolve("entities").resolve("device");
-        if (!Files.isDirectory(deviceRoot)) {
+        if (!directoryExists(deviceRoot)) {
             return List.of();
         }
 
@@ -575,7 +899,7 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
             @Unmodifiable Map<String, @Unmodifiable Map<String, String>> repoMessages,
             ArrayList<ImageEntry> result) throws IOException {
         String category = categoryPath.getFileName().toString();
-        try (var packages = Files.newDirectoryStream(categoryPath, Files::isDirectory)) {
+        try (var packages = Files.newDirectoryStream(categoryPath, RuyiImageCatalogService::directoryExists)) {
             for (Path packagePath : packages) {
                 readPackage(metadata, category, packagePath, deviceIds, repoMessages, result);
             }
@@ -622,20 +946,24 @@ public final class RuyiImageCatalogService implements ImageCatalogService {
     /// @param deviceIds known device ids.
     /// @param packageImages package image entries available for combo resolution.
     /// @param result mutable output list.
+    /// @param onlyCombo filter on combo manifests, or null to include every combo.
     /// @throws IOException when combo entities cannot be read.
     private static void readImageCombos(
             RuyiRepositoryMetadata metadata,
             @Unmodifiable List<String> deviceIds,
             @Unmodifiable List<ImageEntry> packageImages,
-            ArrayList<ImageEntry> result) throws IOException {
+            ArrayList<ImageEntry> result, DirectoryStream.@Nullable Filter<Path> onlyCombo) throws IOException {
         Path comboRoot = metadata.root().resolve("entities").resolve("image-combo");
-        if (!Files.isDirectory(comboRoot)) {
+        if (!directoryExists(comboRoot)) {
             return;
         }
 
         int beforeCount = result.size();
         try (var files = Files.newDirectoryStream(comboRoot, "*.toml")) {
             for (Path comboPath : files) {
+                if (onlyCombo != null && !onlyCombo.accept(comboPath)) {
+                    continue;
+                }
                 @Nullable ImageEntry combo = readImageCombo(metadata, comboPath, deviceIds, packageImages);
                 if (combo != null) {
                     result.add(combo);

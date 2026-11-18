@@ -4,6 +4,7 @@
 package org.glavo.ruyi.imager.core.flash;
 
 import org.glavo.ruyi.imager.core.OperationResult;
+import org.glavo.ruyi.imager.core.AppDirectories;
 import org.glavo.ruyi.imager.core.ProgressEvent;
 import org.glavo.ruyi.imager.core.ProgressUnit;
 import org.glavo.ruyi.imager.core.ProgressReporter;
@@ -14,8 +15,11 @@ import org.glavo.ruyi.imager.core.fastboot.FastbootDevice;
 import org.glavo.ruyi.imager.core.fastboot.FastbootFlashResult;
 import org.glavo.ruyi.imager.core.fastboot.FastbootService;
 import org.glavo.ruyi.imager.core.fastboot.ProcessFastbootService;
+import org.glavo.ruyi.imager.core.image.CacheRootIdentity;
 import org.glavo.ruyi.imager.core.image.ImageCatalogService;
 import org.glavo.ruyi.imager.core.image.ImageComponent;
+import org.glavo.ruyi.imager.core.image.ImageCacheService;
+import org.glavo.ruyi.imager.core.image.CacheLock;
 import org.glavo.ruyi.imager.core.image.ImageEntry;
 import org.glavo.ruyi.imager.core.SdkMessages;
 import org.jetbrains.annotations.NotNullByDefault;
@@ -23,7 +27,9 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.Unmodifiable;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -56,6 +62,9 @@ public final class LocalFlashService implements FlashService {
 
     /// dd-style raw image writer backend.
     private final DdImageWriter ddImageWriter;
+
+    /// Explicit cache root, or null to discover the catalog's root when flashing a local file.
+    private final @Nullable Path cacheDirectory;
 
     /// Creates the local flash service.
     ///
@@ -137,11 +146,46 @@ public final class LocalFlashService implements FlashService {
             FastbootService fastboot,
             BlockDevicePreparer blockDevicePreparer,
             DdImageWriter ddImageWriter) {
+        this(images, devices, fastboot, blockDevicePreparer, ddImageWriter, null);
+    }
+
+    /// Creates the local flash service with cache-aware artifact leases.
+    ///
+    /// @param images image catalog service.
+    /// @param devices block-device service used to re-resolve targets.
+    /// @param fastboot fastboot backend.
+    /// @param blockDevicePreparer block-device preparation hook.
+    /// @param directories application directories used to lease cached artifacts.
+    public LocalFlashService(
+            ImageCatalogService images,
+            @Nullable BlockDeviceService devices,
+            FastbootService fastboot,
+            BlockDevicePreparer blockDevicePreparer,
+            AppDirectories directories) {
+        this(images, devices, fastboot, blockDevicePreparer, DdImageWriter.process(), directories);
+    }
+
+    /// Creates the local flash service.
+    ///
+    /// @param images image catalog service.
+    /// @param devices block-device service used to re-resolve targets.
+    /// @param fastboot fastboot backend.
+    /// @param blockDevicePreparer block-device preparation hook.
+    /// @param ddImageWriter dd-style raw image writer backend.
+    /// @param directories application directories used to lease cached artifacts, or null.
+    private LocalFlashService(
+            ImageCatalogService images,
+            @Nullable BlockDeviceService devices,
+            FastbootService fastboot,
+            BlockDevicePreparer blockDevicePreparer,
+            DdImageWriter ddImageWriter,
+            @Nullable AppDirectories directories) {
         this.images = images;
         this.devices = devices;
         this.fastboot = fastboot;
         this.blockDevicePreparer = blockDevicePreparer;
         this.ddImageWriter = ddImageWriter;
+        this.cacheDirectory = directories == null ? null : directories.cacheDirectory();
     }
 
     /// Executes an image flash request.
@@ -160,7 +204,24 @@ public final class LocalFlashService implements FlashService {
                 + request.verify());
         @Nullable Path localImage = request.localImage();
         if (localImage != null) {
-            return flashBlockImage(localImage, request.target(), request.verify(), reporter);
+            Path source;
+            try {
+                source = localImage.toRealPath();
+            } catch (IOException _) {
+                return OperationResult.failure(SdkMessages.get("core.flash.localImageMissing", localImage));
+            }
+            try (@Nullable CacheSourceLease lease = acquireCacheLease(source)) {
+                if (lease != null) {
+                    lease.root().verify();
+                }
+                return flashBlockImage(source, request.target(), request.verify(),
+                        lease == null ? reporter : lease.root().checking(reporter));
+            } catch (UncheckedIOException failure) {
+                throw failure.getCause();
+            } catch (CacheBusyException _) {
+                LOGGER.warn("Cached image is being cleaned. source=" + source);
+                return OperationResult.failure(SdkMessages.get("core.local.cacheBusy"));
+            }
         }
 
         @Nullable ImageEntry image = request.image();
@@ -177,12 +238,13 @@ public final class LocalFlashService implements FlashService {
 
         if (ProvisionStrategies.isDD(image.strategy())) {
             LOGGER.atInfo().log(() -> "Dispatching dd-v1 flash. atom=" + image.atom());
-            Path materialized = images.downloadImage(image, reporter);
-            @Unmodifiable Map<String, Path> partitions = resolvePartitionPaths(image, materialized);
-            if (partitions.size() == 1 && request.target().blockDevice() != null) {
-                return flashBlockImage(partitions.values().iterator().next(), request.target(), request.verify(), reporter);
-            }
-            return flashBlockPartitions(partitions, request.target(), request.verify(), reporter);
+            return withFlashSource(image, reporter, (materialized, checkedReporter) -> {
+                @Unmodifiable Map<String, Path> partitions = resolvePartitionPaths(image, materialized);
+                if (partitions.size() == 1 && request.target().blockDevice() != null) {
+                    return flashBlockImage(partitions.values().iterator().next(), request.target(), request.verify(), checkedReporter);
+                }
+                return flashBlockPartitions(partitions, request.target(), request.verify(), checkedReporter);
+            });
         }
 
         if (ProvisionStrategies.isFastboot(image.strategy())) {
@@ -192,6 +254,47 @@ public final class LocalFlashService implements FlashService {
 
         LOGGER.atWarn().log(() -> "Unsupported flash strategy. atom=" + image.atom() + ", strategy=" + image.strategy());
         return OperationResult.failure(SdkMessages.get("core.flash.unsupportedStrategy", image.strategy()));
+    }
+
+    /// Performs a flash action with its cache checks attached to progress callbacks.
+    @NotNullByDefault
+    @FunctionalInterface
+    private interface FlashSourceAction {
+        /// Uses the original catalog path and the appropriate progress reporter.
+        OperationResult run(Path materialized, ProgressReporter reporter) throws IOException;
+    }
+
+    /// Keeps a managed source available across all partition writes for catalogs that delegate downloads.
+    private OperationResult withFlashSource(ImageEntry image, ProgressReporter reporter,
+            FlashSourceAction action) throws IOException {
+        try {
+            if (images.supportsCacheLease() || (cacheDirectory == null && images.cacheDirectory() == null)) {
+                return images.withDownloadedImage(image, reporter, materialized -> {
+                    @Nullable Path configured = images.cacheDirectory();
+                    if (configured == null) {
+                        configured = cacheDirectory;
+                    }
+                    if (configured == null || !Files.isDirectory(configured)) {
+                        return action.run(materialized, reporter);
+                    }
+                    CacheRootIdentity root = new CacheRootIdentity(configured);
+                    return action.run(materialized, root.checking(reporter));
+                });
+            }
+            return images.withDownloadedImage(image, reporter, materialized -> {
+                Path source = materialized.toRealPath();
+                try (@Nullable CacheSourceLease lease = acquireCacheLease(source)) {
+                    if (lease != null) {
+                        lease.root().verify();
+                    }
+                    return action.run(materialized, lease == null ? reporter : lease.root().checking(reporter));
+                } catch (CacheBusyException _) {
+                    return OperationResult.failure(SdkMessages.get("core.local.cacheBusy"));
+                }
+            });
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
+        }
     }
 
     /// Writes one raw image to a block device target.
@@ -629,7 +732,25 @@ public final class LocalFlashService implements FlashService {
             return OperationResult.failure(SdkMessages.get("core.fastboot.targetRequired"));
         }
 
-        Path materialized = images.downloadImage(image, reporter);
+        return withFlashSource(
+                image,
+                reporter,
+                (materialized, checkedReporter) -> flashFastbootArtifacts(image, materialized, fastbootDevice, checkedReporter));
+    }
+
+    /// Flashes complete fastboot artifacts inside the catalog's image access callback.
+    ///
+    /// @param image image metadata.
+    /// @param materialized materialized artifact directory.
+    /// @param fastbootDevice connected fastboot device.
+    /// @param reporter progress reporter.
+    /// @return operation result.
+    /// @throws IOException when fastboot execution fails.
+    private OperationResult flashFastbootArtifacts(
+            ImageEntry image,
+            Path materialized,
+            FastbootDevice fastbootDevice,
+            ProgressReporter reporter) throws IOException {
         @Unmodifiable List<ImageComponent> components = image.components();
         if (components.size() <= 1) {
             @Unmodifiable Map<String, Path> partitions = resolvePartitionPaths(image, materialized);
@@ -667,6 +788,139 @@ public final class LocalFlashService implements FlashService {
             fastbootDevice = result.device();
         }
         return OperationResult.success(SdkMessages.get("core.fastboot.success"));
+    }
+
+    /// Acquires the cache lock that owns a materialized artifact.
+    ///
+    /// @param source physical path to the local image.
+    /// @return held lease, or null when the artifact is not inside the application cache.
+    /// @throws IOException when the lock file cannot be opened.
+    /// @throws CacheBusyException when another process holds the cache lock.
+    private @Nullable CacheSourceLease acquireCacheLease(Path source) throws IOException, CacheBusyException {
+        if (cacheDirectory != null) {
+            @Nullable CacheSourceLease lease = acquireCacheLease(source, cacheDirectory);
+            if (lease != null) {
+                return lease;
+            }
+        }
+        @Nullable Path catalogRoot = images.cacheDirectory();
+        return catalogRoot == null || catalogRoot.equals(cacheDirectory) ? null : acquireCacheLease(source, catalogRoot);
+    }
+
+    /// Tries one configured cache root for the materialized source.
+    private @Nullable CacheSourceLease acquireCacheLease(Path source, Path root) throws IOException, CacheBusyException {
+        Path physicalRoot;
+        try {
+            physicalRoot = root.toRealPath();
+        } catch (IOException _) {
+            return null;
+        }
+        @Nullable Path cacheSource = ImageCacheService.resolveCacheTreeSource(physicalRoot, source);
+        if (cacheSource == null) {
+            return null;
+        }
+        @Nullable Path lockPath = cacheLockPath(cacheSource, physicalRoot);
+        if (lockPath == null) {
+            return null;
+        }
+        CacheRootIdentity rootIdentity = new CacheRootIdentity(physicalRoot);
+        @Nullable Path artifact = cacheSource.startsWith(physicalRoot.resolve("artifacts"))
+                ? physicalRoot.resolve(physicalRoot.relativize(cacheSource).subpath(0, 5)) : null;
+        @Nullable Path stored = artifact == null ? null : ImageCacheService.artifactDirectorySpelling(artifact);
+        @Nullable String owner = stored == null ? null : ImageCacheService.artifactInputOwner(stored);
+        @Nullable Path olderLock = owner == null ? null : lockPath.resolveSibling(owner + ".lock");
+        Path first = olderLock == null || lockPath.compareTo(olderLock) < 0 ? lockPath : olderLock;
+        CacheLock firstLease = acquireRequiredLease(rootIdentity, first);
+        @Nullable CacheLock secondLease = null;
+        try {
+            if (olderLock != null) {
+                secondLease = acquireRequiredLease(rootIdentity, first.equals(lockPath) ? olderLock : lockPath);
+            }
+            rootIdentity.verify();
+            if (artifact != null && stored != null) {
+                Path current = ImageCacheService.artifactDirectorySpelling(artifact);
+                if (!current.toString().equals(stored.toString())
+                        || ImageCacheService.isUnpublishedArtifact(physicalRoot, current, images)) {
+                    throw new IOException(SdkMessages.get("core.flash.localImageStaging", source));
+                }
+            }
+            return new CacheSourceLease(rootIdentity, firstLease, secondLease);
+        } catch (IOException | CacheBusyException | RuntimeException | Error failure) {
+            try (firstLease; @Nullable CacheLock second = secondLease) {
+                throw failure;
+            }
+        }
+    }
+
+    /// Acquires one required lease or reports the cache version as busy.
+    private static CacheLock acquireRequiredLease(CacheRootIdentity root, Path lockPath) throws IOException, CacheBusyException {
+        @Nullable CacheLock lease = CacheLock.acquireVersion(root, lockPath);
+        if (lease == null) {
+            throw new CacheBusyException();
+        }
+        return lease;
+    }
+
+    /// Holds the possible owners of the source path until flashing finishes.
+    ///
+    /// @param root verified cache root that supplied the source.
+    /// @param first first acquired version lease.
+    /// @param second second acquired lease for an ambiguous legacy artifact directory.
+    @NotNullByDefault
+    private record CacheSourceLease(CacheRootIdentity root, CacheLock first, @Nullable CacheLock second) implements AutoCloseable {
+        @Override
+        public void close() throws IOException {
+            try (CacheLock _ = first; @Nullable CacheLock _ = second) {
+                // Resources close in reverse acquisition order.
+            }
+        }
+    }
+
+    /// Returns the owning version lock for a cached source and rejects cache working files.
+    ///
+    /// @param source physical path to the local image.
+    /// @param realCache physical cache root.
+    /// @return lock path, or null when the artifact is not a cached image version.
+    private static @Nullable Path cacheLockPath(Path source, Path realCache) throws IOException {
+        Path downloadRoot = realCache.resolve("downloads");
+        Path artifactRoot = realCache.resolve("artifacts");
+        Path importRoot = realCache.resolve("imports");
+        Path relative;
+        if (source.startsWith(downloadRoot)) {
+            relative = downloadRoot.relativize(source);
+        } else if (source.startsWith(artifactRoot)) {
+            relative = artifactRoot.relativize(source);
+        } else if (source.startsWith(importRoot)) {
+            throw new IOException(SdkMessages.get("core.flash.localImageStaging", source));
+        } else {
+            return null;
+        }
+        if (relative.getNameCount() < 4) {
+            return null;
+        }
+        String repoId = relative.getName(0).toString();
+        String category = relative.getName(1).toString();
+        String name = relative.getName(2).toString();
+        String version = relative.getName(3).toString();
+        if (source.startsWith(downloadRoot) && relative.getNameCount() > 5
+                && ImageCacheService.isDownloadStagingDirectory(relative.getName(4))) {
+            throw new IOException(SdkMessages.get("core.flash.localImageStaging", source));
+        }
+        if (!ImageCacheService.isSafeComponent(realCache, repoId) || !ImageCacheService.isSafeComponent(realCache, category)
+                || !ImageCacheService.isSafeComponent(realCache, name) || !ImageCacheService.isSafeComponent(realCache, version)) {
+            return null;
+        }
+        return downloadRoot.resolve(repoId)
+                .resolve(category)
+                .resolve(name)
+                .resolve(version + ".lock");
+    }
+
+    /// Signals that a cached artifact is locked by a cleanup operation.
+    @NotNullByDefault
+    private static final class CacheBusyException extends Exception {
+        /// Serialization identifier.
+        private static final long serialVersionUID = 1L;
     }
 
     /// Holds one component's resolved partition paths for ordered execution after preflight.

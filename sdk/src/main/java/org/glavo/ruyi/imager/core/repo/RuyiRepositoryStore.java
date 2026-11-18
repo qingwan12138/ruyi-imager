@@ -98,7 +98,7 @@ public final class RuyiRepositoryStore {
     /// @throws IOException when the user config cannot be read.
     public @Unmodifiable List<RuyiRepositoryEntry> readEntries() throws IOException {
         Path configFile = directories.configDirectory().resolve("config.toml");
-        if (!Files.isRegularFile(configFile)) {
+        if (Files.notExists(configFile)) {
             LOGGER.atInfo().log(() -> "Repository config is absent. Using default repository. path=" + configFile);
             return List.of(defaultEntry(null, null, null));
         }

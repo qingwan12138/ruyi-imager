@@ -11,6 +11,7 @@ import org.glavo.ruyi.imager.core.StrategySupport;
 import org.glavo.ruyi.imager.core.repo.RuyiRepositoryStore;
 import org.jetbrains.annotations.NotNullByDefault;
 import org.jetbrains.annotations.Nullable;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -24,8 +25,12 @@ import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserDefinedFileAttributeView;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
@@ -34,13 +39,17 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -54,6 +63,200 @@ public final class RuyiDistfileDownloaderTest {
     /// Progress reporter that ignores progress events.
     private static final ProgressReporter NO_PROGRESS = _ -> {
     };
+
+    /// Network consent cannot make an unverified restricted archive usable for local preparation.
+    @Test
+    public void localPreparationRequiresChecksumWithEitherConsent(@TempDir Path root) throws Exception {
+        var directories = new AppDirectories(root.resolve("config"), root.resolve("cache"));
+        Path version = Files.createDirectories(directories.cacheDirectory().resolve("downloads/test/board-image/image/1"));
+        Files.write(version.resolve("disk.img"), new byte[4]);
+        var archive = new RuyiDistfile("disk.img", List.of(), 4L, Map.of(), true, false, null, 0, List.of(), "raw");
+        var image = new ImageEntry("test", "board-image", "image", "1", null, "board-image/image", "Image",
+                "Vendor", "board", "generic", "dd-v1", Map.of("disk", "disk.img"), List.of(archive), StrategySupport.SUPPORTED);
+        var service = new RuyiImageCatalogService(directories, new RuyiRepositoryStore(directories));
+        assertEquals(List.of(archive), service.prepareLocalImage(image, List.of(), false, NO_PROGRESS));
+        assertThrows(IOException.class, () -> service.prepareLocalImage(image, List.of(), true, NO_PROGRESS));
+        assertFalse(Files.exists(directories.cacheDirectory().resolve("artifacts")));
+    }
+
+    /// Completing one public request must leave the resume directory available to another request.
+    @Test
+    public void pendingDownloadKeepsItsStagingDirectory(@TempDir Path directory) throws Exception {
+        byte[] content = {1, 2, 3};
+        try (TinyHttpServer server = new TinyHttpServer(content);
+             HttpClient client = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY).build()) {
+            var downloader = new RuyiDistfileDownloader(client);
+            var checksums = Map.of("sha256", sha256(content));
+            var pending = new RuyiDistfile("first", List.of(server.uri("/first")), 3L, checksums,
+                    false, false, null, 0, List.of(), "raw");
+            var other = new RuyiDistfile("second", List.of(server.uri("/second")), 3L, checksums,
+                    false, false, null, 0, List.of(), "raw");
+            var completedOther = new AtomicBoolean();
+            downloader.download(pending, directory, _ -> {
+                if (completedOther.compareAndSet(false, true)) {
+                    assertDoesNotThrow(() -> downloader.download(other, directory, NO_PROGRESS));
+                }
+            });
+            assertArrayEquals(content, Files.readAllBytes(directory.resolve("first")));
+            assertArrayEquals(content, Files.readAllBytes(directory.resolve("second")));
+        }
+    }
+
+    /// A verified cache hit in a read-only lookalike hierarchy needs no parent write access.
+    @Test
+    public void standaloneDownloadNeedsOnlyTargetWriteAccess(@TempDir Path root) throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(root).supportsFileAttributeView("posix"));
+        Path target = Files.createDirectories(root.resolve("downloads/team/board/image/1"));
+        Path parent = target.getParent();
+        byte[] bytes = "standalone archive".getBytes(StandardCharsets.UTF_8);
+        Files.write(target.resolve("cached"), bytes);
+        Set<PosixFilePermission> rootPermissions = Files.getPosixFilePermissions(root);
+        Set<PosixFilePermission> parentPermissions = Files.getPosixFilePermissions(parent);
+        Set<PosixFilePermission> readOnly = Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE);
+        Files.setPosixFilePermissions(root, readOnly);
+        try (TinyHttpServer server = new TinyHttpServer(bytes)) {
+            Assumptions.assumeFalse(Files.isWritable(root));
+            var cached = new RuyiDistfile("cached", List.of(), (long) bytes.length,
+                    Map.of("sha256", sha256(bytes)), false, false, null, 0, List.of(), "raw");
+            var fresh = new RuyiDistfile("fresh", List.of(server.uri("/fresh")), (long) bytes.length,
+                    cached.checksums(), false, false, null, 0, List.of(), "raw");
+            var downloader = new RuyiDistfileDownloader();
+
+            assertEquals(target.resolve("cached"), downloader.download(cached, target, NO_PROGRESS));
+            assertFalse(Files.exists(parent.resolve("1.lock")));
+            Files.setPosixFilePermissions(parent, readOnly);
+            Assumptions.assumeFalse(Files.isWritable(parent));
+            assertEquals(target.resolve("cached"), downloader.download(cached, target, NO_PROGRESS));
+            assertArrayEquals(bytes, Files.readAllBytes(downloader.downloadStandalone(fresh, target, NO_PROGRESS)));
+            assertFalse(Files.exists(parent.resolve("1.lock")));
+        } finally {
+            Files.setPosixFilePermissions(parent, parentPermissions);
+            Files.setPosixFilePermissions(root, rootPermissions);
+        }
+    }
+
+    /// A standalone fresh download addresses a known staging slot without enumerating its target.
+    @Test
+    public void downloadsIntoNonEnumerableStandaloneDirectory(@TempDir Path root) throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(root).supportsFileAttributeView("posix"));
+        Path target = Files.createDirectory(root.resolve("output"));
+        var permissions = Files.getPosixFilePermissions(target);
+        byte[] bytes = "standalone archive".getBytes(StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("-wx------"));
+        try (TinyHttpServer server = new TinyHttpServer(bytes)) {
+            Assumptions.assumeFalse(Files.isReadable(target));
+            var fresh = new RuyiDistfile("fresh", List.of(server.uri("/fresh")), (long) bytes.length,
+                    Map.of("sha256", sha256(bytes)), false, false, null, 0, List.of(), "raw");
+            assertArrayEquals(bytes, Files.readAllBytes(new RuyiDistfileDownloader().download(fresh, target, NO_PROGRESS)));
+        } finally {
+            Files.setPosixFilePermissions(target, permissions);
+        }
+    }
+
+    /// A managed version without a writable compatibility lock fails before transferring any bytes.
+    @Test
+    public void doesNotWriteManagedVersionWithoutCompatibilityLock(@TempDir Path cache) throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(cache).supportsFileAttributeView("posix"));
+        Path version = Files.createDirectories(cache.resolve("downloads/test/board-image/image/1"));
+        Path parent = version.getParent();
+        var permissions = Files.getPosixFilePermissions(parent);
+        Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("r-x------"));
+        try (TinyHttpServer server = new TinyHttpServer(new byte[]{1})) {
+            Assumptions.assumeFalse(Files.isWritable(parent));
+            var file = new RuyiDistfile("disk", List.of(server.uri("/disk")), 1L,
+                    Map.of("sha256", sha256(new byte[]{1})), false, false, null, 0, List.of(), "raw");
+            assertThrows(IOException.class, () -> new RuyiDistfileDownloader().download(file, version, NO_PROGRESS));
+            assertEquals(0, server.requests.get());
+            assertFalse(Files.exists(version.resolve("disk")));
+        } finally {
+            Files.setPosixFilePermissions(parent, permissions);
+        }
+    }
+
+    /// Explicit managed download roots cannot point at an unrelated uppercase downloads tree.
+    @Test
+    public void rejectsUnmanagedUppercaseDownloadsTree(@TempDir Path cache) throws Exception {
+        Path version = Files.createDirectories(cache.resolve("DOWNLOADS/test/board-image/image/1"));
+        Assumptions.assumeFalse(Files.exists(cache.resolve("downloads")));
+        Files.writeString(version.resolve("disk"), "manually acquired");
+        var file = new RuyiDistfile("disk", List.of(), null, Map.of(), true, false, null, 0, List.of(), "raw");
+        assertThrows(IOException.class, () -> new RuyiDistfileDownloader().download(file, version, cache, NO_PROGRESS));
+        assertFalse(Files.exists(version.resolveSibling("1.lock")));
+    }
+
+    /// Compatibility-only publication resolves and locks a managed version directory alias.
+    @Test
+    public void locksManagedDirectoryAlias(@TempDir Path cache) throws Exception {
+        Path version = Files.createDirectories(cache.resolve("downloads/test/board-image/image/1"));
+        Path alias = cache.resolve("version-alias");
+        try {
+            Files.createSymbolicLink(alias, version);
+        } catch (IOException | UnsupportedOperationException failure) {
+            Assumptions.assumeTrue(false, failure.toString());
+        }
+        Path target = Files.writeString(version.resolve("disk.part"), "old");
+        Path compatibility = Files.createFile(version.resolveSibling("1.lock"));
+        byte[] bytes = {1, 2, 3, 4};
+        try (TinyHttpServer server = new TinyHttpServer(bytes)) {
+            var file = new RuyiDistfile("disk.part", List.of(server.uri("/disk.part")), (long) bytes.length,
+                    Map.of("sha256", sha256(bytes)), false, false, null, 0, List.of(), "raw");
+            var downloader = new RuyiDistfileDownloader();
+            assertTrue(CacheTreeRemoval.withVersionLock(cache.toRealPath(), cache.relativize(compatibility),
+                    () -> assertThrows(IOException.class, () -> downloader.download(file, alias, NO_PROGRESS))));
+            assertEquals(0, server.requests.get());
+            assertEquals(alias.resolve("disk.part"), downloader.download(file, alias, NO_PROGRESS));
+            assertArrayEquals(bytes, Files.readAllBytes(target));
+            assertFalse(CacheLock.hasEstablishedVersionLease(cache, cache.relativize(compatibility)));
+        }
+    }
+
+    /// Legacy recovery preserves a declared archive spelled with equivalent Unicode normalization.
+    @Test
+    public void doesNotUseNormalizedDeclaredArchiveAsLegacyPartial(@TempDir Path cache) throws Exception {
+        Path version = Files.createDirectories(cache.resolve("downloads/test/board-image/image/1"));
+        Path legacy = Files.writeString(version.resolve("caf\u00e9.part"), "old");
+        String declaredName = "cafe\u0301.part";
+        Assumptions.assumeTrue(Files.exists(version.resolve(declaredName)));
+        byte[] bytes = {1, 2, 3, 4};
+        try (TinyHttpServer server = new TinyHttpServer(bytes)) {
+            var file = new RuyiDistfile("caf\u00e9", List.of(server.uri("/cafe")), (long) bytes.length,
+                    Map.of("sha256", sha256(bytes)), false, false, null, 0, List.of(), "raw");
+            var declared = new RuyiDistfile(declaredName, List.of(), null, Map.of(), true, false, null, 0, List.of(), "raw");
+            new RuyiDistfileDownloader().downloadManaged(file, version, new CacheRootIdentity(cache),
+                    List.of(file, declared), NO_PROGRESS);
+            assertEquals(List.of(), server.rangeRequests());
+            assertEquals("old", Files.readString(legacy));
+        }
+    }
+
+    /// Retains the active partial when cleanup runs during a direct download into the managed layout.
+    @Test
+    public void protectsLegacyPublicDownloadFromManagedCleanup(@TempDir Path cache) throws Exception {
+        byte[] content = "a cached archive".getBytes(StandardCharsets.UTF_8);
+        Path version = cache.resolve("downloads/test/board-image/image/1");
+        var service = new ImageCacheService(new AppDirectories(cache.resolve("config"), cache));
+        AtomicBoolean checked = new AtomicBoolean();
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            var archive = new RuyiDistfile("root", List.of(server.uri("/root")), (long) content.length,
+                    Map.of("sha256", sha256(content)), false, false, null, 0, List.of(), "raw");
+            Path result = new RuyiDistfileDownloader().download(archive, version, event -> {
+                if (event.currentBytes() != null && event.currentBytes() > 0 && checked.compareAndSet(false, true)) {
+                    assertEquals(0, service.cleanPartials().removedFiles());
+                    assertEquals(0, service.cleanAll().removedFiles());
+                    assertTrue(Files.isRegularFile(version.resolve(".download-partials-0/root.part")));
+                }
+            });
+            assertTrue(checked.get());
+            assertArrayEquals(content, Files.readAllBytes(result));
+
+            Path otherVersion = version.resolveSibling("2");
+            Path otherLock = cache.relativize(version.resolveSibling("2.lock"));
+            assertTrue(CacheTreeRemoval.withVersionLock(cache.toRealPath(), otherLock, () ->
+                    assertThrows(IOException.class,
+                            () -> new RuyiDistfileDownloader().download(archive, otherVersion, NO_PROGRESS))));
+            assertEquals(1, server.requests.get());
+        }
+    }
 
     /// Local preparation never fetches missing components without explicit authorization.
     @Test
@@ -78,6 +281,290 @@ public final class RuyiDistfileDownloaderTest {
             assertEquals("local", Files.readString(local));
             assertTrue(service.prepareLocalImage(image, List.of(), false, NO_PROGRESS).isEmpty());
             assertEquals(1, server.requests.get());
+        }
+    }
+
+    /// Keeps a completed archive separate from another archive's resume file.
+    @Test
+    public void preservesArchiveWithReservedPartialName(@TempDir Path root) throws Exception {
+        byte[] downloaded = "remote".getBytes(StandardCharsets.UTF_8);
+        byte[] retained = "old".getBytes(StandardCharsets.UTF_8);
+        try (TinyHttpServer server = new TinyHttpServer(downloaded)) {
+            Path cache = root.resolve("cache");
+            Path directory = Files.createDirectories(cache.resolve("downloads/test/board-image/combo/1"));
+            Path existing = Files.write(directory.resolve("root.part"), retained);
+            Path reservedDirectoryName = Files.write(directory.resolve(".download-partials-0"), retained);
+            var first = new RuyiDistfile("root", List.of(server.uri("/root")), (long) downloaded.length,
+                    Map.of("sha256", sha256(downloaded)), false, false, null, 0, List.of(), "raw");
+            var second = new RuyiDistfile("root.part", List.of(), (long) retained.length,
+                    Map.of("sha256", sha256(retained)), true, false, null, 0, List.of(), "raw");
+            var third = new RuyiDistfile(".download-partials-0", List.of(), (long) retained.length,
+                    Map.of("sha256", sha256(retained)), true, false, null, 0, List.of(), "raw");
+            var image = new ImageEntry("test", "board-image", "combo", "1", null, "board-image/combo", "Combo",
+                    "Vendor", "board", "generic", "dd-v1", Map.of("disk", "root"),
+                    List.of(first, second, third), StrategySupport.SUPPORTED);
+            var directories = new AppDirectories(root.resolve("config"), cache);
+            var service = new RuyiImageCatalogService(directories, new RuyiRepositoryStore(directories));
+
+            assertTrue(service.prepareLocalImage(image, List.of(), true, NO_PROGRESS).isEmpty());
+            assertArrayEquals(downloaded, Files.readAllBytes(directory.resolve("root")));
+            assertArrayEquals(retained, Files.readAllBytes(existing));
+            assertArrayEquals(retained, Files.readAllBytes(reservedDirectoryName));
+            assertEquals(List.of(), server.rangeRequests());
+        }
+    }
+
+    /// Protects cached archives added after a caller loaded its image declarations.
+    @Test
+    public void preservesArchiveWithoutFreshDeclarations(@TempDir Path directory) throws Exception {
+        byte[] downloaded = "remote".getBytes(StandardCharsets.UTF_8);
+        byte[] retained = "old declaration".getBytes(StandardCharsets.UTF_8);
+        try (TinyHttpServer server = new TinyHttpServer(downloaded)) {
+            Path existing = Files.write(directory.resolve("root.part"), retained);
+            var distfile = new RuyiDistfile("root", List.of(server.uri("/root")), (long) downloaded.length,
+                    Map.of("sha256", sha256(downloaded)), false, false, null, 0, List.of(), "raw");
+
+            assertArrayEquals(downloaded, Files.readAllBytes(
+                    new RuyiDistfileDownloader().download(distfile, directory, NO_PROGRESS)));
+            assertArrayEquals(retained, Files.readAllBytes(existing));
+            assertEquals(List.of(), server.rangeRequests());
+        }
+    }
+
+    /// Copies and resumes a legacy sibling without writing to the original file.
+    @Test
+    public void resumesLegacySiblingWithoutChangingIt(@TempDir Path directory) throws Exception {
+        byte[] content = "complete archive".getBytes(StandardCharsets.UTF_8);
+        byte[] prefix = Arrays.copyOf(content, 4);
+        Path legacy = Files.write(directory.resolve("root.part"), prefix);
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            var archive = new RuyiDistfile("root", List.of(server.uri("/root")), (long) content.length,
+                    Map.of("sha256", sha256(content)), false, false, null, 0, List.of(), "raw");
+            Path result = new RuyiDistfileDownloader().download(archive, directory, NO_PROGRESS);
+            assertEquals(List.of("bytes=4-"), server.rangeRequests());
+            assertArrayEquals(content, Files.readAllBytes(result));
+            assertArrayEquals(prefix, Files.readAllBytes(legacy));
+        }
+    }
+
+    /// A stale legacy prefix gets one clean retry against the same source.
+    @Test
+    public void retriesStaleLegacyPrefixFromZero(@TempDir Path directory) throws Exception {
+        byte[] content = "complete archive".getBytes(StandardCharsets.UTF_8);
+        byte[] prefix = "old!".getBytes(StandardCharsets.UTF_8);
+        Path legacy = Files.write(directory.resolve("root.part"), prefix);
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            var archive = new RuyiDistfile("root", List.of(server.uri("/root")), (long) content.length,
+                    Map.of("sha256", sha256(content)), false, false, null, 0, List.of(), "raw");
+            Path result = new RuyiDistfileDownloader().download(archive, directory, NO_PROGRESS);
+            assertEquals(2, server.requests.get());
+            assertEquals(List.of("bytes=4-"), server.rangeRequests());
+            assertArrayEquals(content, Files.readAllBytes(result));
+            assertArrayEquals(prefix, Files.readAllBytes(legacy));
+        }
+    }
+
+    /// A new archive can occupy a staging name while an unrelated download still resumes.
+    @Test
+    public void recoversPartialsWhenAnArchiveClaimsAStagingSlot(@TempDir Path directory) throws Exception {
+        byte[] content = "complete archive".getBytes(StandardCharsets.UTF_8);
+        Path original = resumeDirectory(directory);
+        String name = original.getFileName().toString();
+        Files.write(original.resolve(name + ".part"), Arrays.copyOf(content, 2));
+        Files.write(original.resolve("root.part"), Arrays.copyOf(content, 4));
+        Files.write(Files.createDirectory(directory.resolve(".download-partials-1")).resolve("other.part"), content);
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            var unavailable = new RuyiDistfile(name, List.of(URI.create("file:///unavailable")),
+                    (long) content.length, Map.of("sha256", sha256(content)), false, false, null, 0, List.of(), "raw");
+            var colliding = new RuyiDistfile(name, List.of(server.uri("/staging")),
+                    (long) content.length, Map.of("sha256", sha256(content)), false, false, null, 0, List.of(), "raw");
+            var resumed = new RuyiDistfile("root", List.of(server.uri("/root")), (long) content.length,
+                    Map.of("sha256", sha256(content)), false, false, null, 0, List.of(), "raw");
+            var archives = List.of(colliding, resumed);
+            var downloader = new RuyiDistfileDownloader();
+            var root = new CacheRootIdentity(directory);
+            assertThrows(IOException.class, () -> downloader.downloadManaged(unavailable, directory, root, archives, NO_PROGRESS));
+            assertEquals(original, downloader.downloadManaged(colliding, directory, root, archives, NO_PROGRESS));
+            assertArrayEquals(content, Files.readAllBytes(original));
+            assertArrayEquals(content, Files.readAllBytes(downloader.downloadManaged(resumed, directory, root, archives, NO_PROGRESS)));
+            assertEquals(List.of("bytes=2-", "bytes=4-"), server.rangeRequests());
+            assertArrayEquals(content, Files.readAllBytes(directory.resolve(".download-partials-1/other.part")));
+        }
+    }
+
+    /// Clears the manual destination and preserves its resume data during local import.
+    @Test
+    public void clearsStagingCollisionForManualAndLocalAcquisition(@TempDir Path root) throws Exception {
+        byte[] content = "local archive".getBytes(StandardCharsets.UTF_8);
+        Path cache = root.resolve("cache");
+        Path version = Files.createDirectories(cache.resolve("downloads/test/board-image/image/1"));
+        Path archivePath = resumeDirectory(version);
+        byte[] prefix = Arrays.copyOf(content, 4);
+        Files.write(archivePath.resolve("root.part"), prefix);
+        String name = archivePath.getFileName().toString();
+        Path source = Files.write(root.resolve("local"), content);
+        var archive = new RuyiDistfile(name, List.of(), (long) content.length, Map.of("sha256", sha256(content)),
+                true, false, null, 0, List.of(), "raw");
+        var image = new ImageEntry("test", "board-image", "image", "1", null, "board-image/image", "Image",
+                "Vendor", "board", "generic", "dd-v1", Map.of("disk", name), List.of(archive), StrategySupport.SUPPORTED);
+        var directories = new AppDirectories(root.resolve("config"), cache);
+        var service = new RuyiImageCatalogService(directories, new RuyiRepositoryStore(directories));
+
+        assertThrows(IOException.class, () -> service.downloadImage(image, NO_PROGRESS));
+        assertFalse(Files.exists(archivePath));
+        Path relocated = version.resolve(".download-partials-1");
+        Files.move(relocated, archivePath);
+        assertTrue(service.prepareLocalImage(image, List.of(source), false, NO_PROGRESS).isEmpty());
+        assertArrayEquals(content, Files.readAllBytes(archivePath));
+        assertArrayEquals(prefix, Files.readAllBytes(relocated.resolve("root.part")));
+    }
+
+    /// Preserves an ordinary uppercase directory on case-sensitive filesystems.
+    @Test
+    public void doesNotRelocateUppercaseOrdinaryDirectory(@TempDir Path directory) throws Exception {
+        String name = ".DOWNLOAD-PARTIALS-0";
+        Path ordinary = Files.createDirectory(directory.resolve(name));
+        Assumptions.assumeFalse(Files.exists(directory.resolve(".download-partials-0")), "filesystem is case-sensitive");
+        Path existing = Files.writeString(ordinary.resolve("existing"), "ordinary directory");
+        var archive = new RuyiDistfile(name, List.of(URI.create("file:///unavailable")), 1L,
+                Map.of("sha256", sha256(new byte[1])), false, false, null, 0, List.of(), "raw");
+        assertThrows(IOException.class, () -> new RuyiDistfileDownloader().download(archive, directory, NO_PROGRESS));
+        assertEquals("ordinary directory", Files.readString(existing));
+    }
+
+    /// Keeps a verified partial when final archive publication fails and never contacts a second source.
+    @Test
+    public void preservesVerifiedPartialOnPublicationFailure(@TempDir Path directory) throws Exception {
+        byte[] content = "complete archive".getBytes(StandardCharsets.UTF_8);
+        Path target = Files.createDirectory(directory.resolve("root"));
+        Files.writeString(target.resolve("existing"), "retained");
+        try (TinyHttpServer source = new TinyHttpServer(content);
+             TinyHttpServer mirror = new TinyHttpServer(content)) {
+            var distfile = new RuyiDistfile("root", List.of(source.uri("/root"), mirror.uri("/no-range")),
+                    (long) content.length, Map.of("sha256", sha256(content)), false, false, null, 0, List.of(), "raw");
+            var failure = assertThrows(IOException.class,
+                    () -> new RuyiDistfileDownloader().download(distfile, directory, NO_PROGRESS));
+            assertInstanceOf(java.nio.file.FileSystemException.class, failure);
+            assertEquals(1, source.requests.get());
+            assertEquals(0, mirror.requests.get());
+            assertArrayEquals(content, Files.readAllBytes(directory.resolve(".download-partials-0/root.part")));
+            assertEquals("retained", Files.readString(target.resolve("existing")));
+        }
+    }
+
+    /// Coordinates active staging across public downloader instances that share a version directory.
+    @Test
+    public void publishesAnArchiveNamedLikeAnIdleStagingSlot(@TempDir Path directory) throws Exception {
+        byte[] content = "archive".getBytes(StandardCharsets.UTF_8);
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            var sums = Map.of("sha256", sha256(content));
+            var first = new RuyiDistfile("disk.raw", List.of(server.uri("/first")), (long) content.length,
+                    sums, false, false, null, 0, List.of(), "raw");
+            var second = new RuyiDistfile(".download-partials-0", List.of(server.uri("/second")), (long) content.length,
+                    sums, false, false, null, 0, List.of(), "raw");
+            var downloader = new RuyiDistfileDownloader();
+            Path firstPath = downloader.download(first, directory, NO_PROGRESS);
+            Path secondPath = downloader.download(second, directory, NO_PROGRESS);
+            assertArrayEquals(content, Files.readAllBytes(firstPath));
+            assertArrayEquals(content, Files.readAllBytes(secondPath));
+        }
+    }
+
+    /// Coordinates active staging across public downloader processes that share a version directory.
+    @Test
+    public void doesNotRelocateAnotherPublicDownloadsActiveStaging(@TempDir Path directory) throws Exception {
+        byte[] content = "complete archive".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch connecting = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        try (TinyHttpServer server = new TinyHttpServer(content);
+             var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = new RuyiDistfile("root", List.of(server.uri("/root")), (long) content.length,
+                    Map.of("sha256", sha256(content)), false, false, null, 0, List.of(), "raw");
+            var second = new RuyiDistfile(".download-partials-0", List.of(server.uri("/reserved")),
+                    (long) content.length, Map.of("sha256", sha256(content)), false, false, null, 0, List.of(), "raw");
+            var original = new RuyiDistfileDownloader();
+            var firstResult = tasks.submit(() -> original.download(first, directory, _ -> {
+                connecting.countDown();
+                try {
+                    resume.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+            try {
+                assertTrue(connecting.await(5, TimeUnit.SECONDS));
+                assertSeparateDownloaderSeesBusySlot(directory, second);
+                resume.countDown();
+                assertArrayEquals(content, Files.readAllBytes(firstResult.get(5, TimeUnit.SECONDS)));
+                assertEquals(1, server.requests.get());
+                assertTrue(Files.isDirectory(directory.resolve(second.name())));
+            } finally {
+                resume.countDown();
+            }
+        }
+    }
+
+    /// Starts a second JVM to verify the busy slot check does not rely on process-local state.
+    private static void assertSeparateDownloaderSeesBusySlot(Path directory, RuyiDistfile archive) throws Exception {
+        Path javaBinary = Path.of(System.getProperty("java.home"), "bin", "java");
+        var locations = new ArrayList<String>();
+        for (Class<?> type : List.of(StagingCollisionProbe.class, RuyiDistfileDownloader.class,
+                org.slf4j.Logger.class, org.junit.jupiter.api.Test.class)) {
+            locations.add(Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()).toString());
+        }
+        Process child = new ProcessBuilder(javaBinary.toString(), "--enable-native-access=ALL-UNNAMED", "-cp",
+                String.join(java.io.File.pathSeparator, locations), StagingCollisionProbe.class.getName(),
+                directory.toString(), archive.name(), archive.sourceUris().getFirst().toString(),
+                Long.toString(archive.sizeBytes()), archive.checksums().get("sha256")).redirectErrorStream(true).start();
+        try {
+            assertTrue(child.waitFor(15, TimeUnit.SECONDS), "Staging collision probe did not exit");
+            assertEquals(0, child.exitValue(), new String(child.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+        } finally {
+            if (child.isAlive()) {
+                child.destroyForcibly();
+            }
+        }
+    }
+
+    /// Runs a competing standalone download in a separate JVM.
+    @NotNullByDefault
+    public static final class StagingCollisionProbe {
+        /// Requires the downloader to reject the occupied staging name before contacting its source.
+        public static void main(String[] args) throws IOException {
+            var archive = new RuyiDistfile(args[1], List.of(URI.create(args[2])), Long.parseLong(args[3]),
+                    Map.of("sha256", args[4]), false, false, null, 0, List.of(), "raw");
+            try {
+                new RuyiDistfileDownloader().downloadStandalone(archive, Path.of(args[0]), _ -> { });
+                throw new AssertionError("Another process's staging slot was available for publication");
+            } catch (java.nio.file.FileAlreadyExistsException expected) {
+                // The other process owns an active reservation.
+            }
+        }
+    }
+
+    /// An oversized response leaves no fresh empty partial.
+    @Test
+    public void removesFreshEmptyPartialAfterOversizedResponse(@TempDir Path root) throws Exception {
+        byte[] payload = "too long".getBytes(StandardCharsets.UTF_8);
+        try (TinyHttpServer server = new TinyHttpServer(payload)) {
+            Path cache = root.resolve("cache");
+            Path directory = Files.createDirectories(cache.resolve("downloads/test/board-image/image/1"));
+            Path partial = directory.resolve(RuyiDistfileDownloader.DOWNLOAD_PARTIAL_DIRECTORY_PREFIX + "0")
+                    .resolve("root.part");
+            RuyiDistfile distfile = new RuyiDistfile(
+                    "root", List.of(server.uri("/root")), 1L, Map.of("sha256", sha256(new byte[1])),
+                    false, false, null, 0, List.of(), "raw");
+
+            var directories = new AppDirectories(root.resolve("config"), cache);
+            var service = new RuyiImageCatalogService(directories, new RuyiRepositoryStore(directories));
+            var image = new ImageEntry("test", "board-image", "image", "1", null, "board-image/image", "Image",
+                    "Vendor", "board", "generic", "dd-v1", Map.of("disk", "root"),
+                    List.of(distfile), StrategySupport.SUPPORTED);
+            assertThrows(IOException.class, () -> service.downloadImage(image, NO_PROGRESS));
+
+            assertEquals(1, server.requests.get());
+            assertFalse(Files.exists(partial));
+            assertFalse(Files.exists(directory.resolve("root")));
         }
     }
 
@@ -109,6 +596,91 @@ public final class RuyiDistfileDownloaderTest {
         }
     }
 
+    /// Resuming from a hard-linked partial preserves the other name's bytes.
+    @Test
+    public void resumesWithoutWritingToAnExistingHardLink(@TempDir Path directory) throws Exception {
+        byte[] content = new byte[1024];
+        Arrays.fill(content, (byte) 7);
+        byte[] prefix = Arrays.copyOf(content, 128);
+        Path original = Files.write(directory.resolve("preserved.raw"), prefix);
+        try {
+            Files.createLink(resumeDirectory(directory).resolve("image.raw.part"), original);
+            Path staging = Files.createDirectory(resumeDirectory(directory).resolve(
+                    RuyiDistfileDownloader.DOWNLOAD_PARTIAL_DIRECTORY_PREFIX + "leftover"));
+            Files.createLink(staging.resolve("resume"), original);
+        } catch (IOException | UnsupportedOperationException _) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "hard links are unavailable");
+        }
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            RuyiDistfile distfile = new RuyiDistfile("image.raw", List.of(server.uri("/image.raw")),
+                    (long) content.length, Map.of("sha256", sha256(content)), false, true, null, 0, List.of(), "raw");
+
+            Path result = new RuyiDistfileDownloader().download(distfile, directory, NO_PROGRESS);
+
+            assertArrayEquals(content, Files.readAllBytes(result));
+            assertArrayEquals(prefix, Files.readAllBytes(original));
+            assertEquals(List.of("bytes=128-"), server.rangeRequests());
+        }
+    }
+
+    /// Resumes an unshared partial in place on a file system supporting named attributes.
+    @Test
+    public void reusesAnUnsharedPartial(@TempDir Path directory) throws Exception {
+        byte[] content = new byte[1024];
+        Arrays.fill(content, (byte) 7);
+        Path partial = Files.write(resumeDirectory(directory).resolve("image.raw.part"), Arrays.copyOf(content, 128));
+        var attributes = Files.getFileAttributeView(partial, UserDefinedFileAttributeView.class);
+        org.junit.jupiter.api.Assumptions.assumeTrue(attributes != null, "named attributes are unavailable");
+        try {
+            attributes.write("resume-test", ByteBuffer.wrap(new byte[]{1}));
+        } catch (IOException | UnsupportedOperationException _) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "named attributes are unavailable");
+        }
+
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            RuyiDistfile distfile = new RuyiDistfile("image.raw", List.of(server.uri("/image.raw")),
+                    (long) content.length, Map.of("sha256", sha256(content)), false, true, null, 0, List.of(), "raw");
+
+            Path result = new RuyiDistfileDownloader().download(distfile, directory, NO_PROGRESS);
+
+            assertArrayEquals(content, Files.readAllBytes(result));
+            assertEquals(List.of("bytes=128-"), server.rangeRequests());
+            assertTrue(Files.getFileAttributeView(result, UserDefinedFileAttributeView.class).list().contains("resume-test"));
+            assertPublishedWithEmptyResumeDirectory(result);
+        }
+    }
+
+    /// A completed download leaves only the published archive and the reusable empty slot.
+    private static void assertPublishedWithEmptyResumeDirectory(Path result) throws IOException {
+        Path directory = result.getParent();
+        Path slot = directory.resolve(RuyiDistfileDownloader.DOWNLOAD_PARTIAL_DIRECTORY_PREFIX + "0");
+        try (var siblings = Files.list(directory); var entries = Files.list(slot)) {
+            assertEquals(Set.of(result, slot), Set.copyOf(siblings.toList()));
+            assertTrue(entries.findAny().isEmpty());
+        }
+    }
+
+    /// Refuses to open a linked partial for writing.
+    @Test
+    public void leavesSymbolicPartialTargetUnchanged(@TempDir Path directory) throws Exception {
+        byte[] content = new byte[1024];
+        byte[] prefix = Arrays.copyOf(content, 128);
+        Path original = Files.write(directory.resolve("preserved.raw"), prefix);
+        try {
+            Files.createSymbolicLink(resumeDirectory(directory).resolve("image.raw.part"), original);
+        } catch (IOException | UnsupportedOperationException _) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "symbolic links are unavailable");
+        }
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            RuyiDistfile distfile = new RuyiDistfile("image.raw", List.of(server.uri("/image.raw")),
+                    (long) content.length, Map.of("sha256", sha256(content)), false, true, null, 0, List.of(), "raw");
+
+            assertThrows(IOException.class, () -> new RuyiDistfileDownloader().download(distfile, directory, NO_PROGRESS));
+            assertArrayEquals(prefix, Files.readAllBytes(original));
+            assertTrue(server.rangeRequests().isEmpty());
+        }
+    }
+
     /// Verifies that an existing partial file is resumed with a Range request.
     ///
     /// @param temporaryDirectory temporary test directory.
@@ -120,7 +692,7 @@ public final class RuyiDistfileDownloaderTest {
             content[i] = (byte) i;
         }
 
-        Files.write(temporaryDirectory.resolve("image.raw.part"), Arrays.copyOf(content, 128));
+        Files.write(resumeDirectory(temporaryDirectory).resolve("image.raw.part"), Arrays.copyOf(content, 128));
         try (TinyHttpServer server = new TinyHttpServer(content)) {
             RuyiDistfile distfile = new RuyiDistfile(
                     "image.raw",
@@ -157,7 +729,14 @@ public final class RuyiDistfileDownloaderTest {
             content[i] = (byte) i;
         }
 
-        Files.write(temporaryDirectory.resolve("image.raw.part"), Arrays.copyOf(content, 128));
+        byte[] prefix = Arrays.copyOf(content, 128);
+        Path oldLink = Files.write(temporaryDirectory.resolve("retained.raw"), prefix);
+        Path partial = resumeDirectory(temporaryDirectory).resolve("image.raw.part");
+        try {
+            Files.createLink(partial, oldLink);
+        } catch (IOException | UnsupportedOperationException failure) {
+            Assumptions.assumeTrue(false, failure.toString());
+        }
         try (TinyHttpServer server = new TinyHttpServer(content)) {
             RuyiDistfile distfile = new RuyiDistfile(
                     "image.raw",
@@ -175,6 +754,7 @@ public final class RuyiDistfileDownloaderTest {
             Path result = new RuyiDistfileDownloader().download(distfile, temporaryDirectory, events::add);
 
             assertArrayEquals(content, Files.readAllBytes(result));
+            assertArrayEquals(prefix, Files.readAllBytes(oldLink));
             assertEquals(List.of("bytes=128-"), server.rangeRequests());
             assertConnectingEvent(events);
             assertTrue(
@@ -193,7 +773,7 @@ public final class RuyiDistfileDownloaderTest {
     @Test
     public void restartsInvalidCompletePartialDownload(@TempDir Path temporaryDirectory) throws Exception {
         byte[] content = "complete image".getBytes(StandardCharsets.UTF_8);
-        Files.write(temporaryDirectory.resolve("image.raw.part"), new byte[content.length]);
+        Files.write(resumeDirectory(temporaryDirectory).resolve("image.raw.part"), new byte[content.length]);
         try (TinyHttpServer server = new TinyHttpServer(content)) {
             RuyiDistfile distfile = new RuyiDistfile(
                     "image.raw",
@@ -241,7 +821,8 @@ public final class RuyiDistfileDownloaderTest {
             @Nullable Throwable cause = exception.getCause();
             assertNotNull(cause);
             assertTrue(cause.getMessage().contains("declared size"), exception.toString());
-            Path partial = temporaryDirectory.resolve("image.raw.part");
+            Path partial = temporaryDirectory.resolve(RuyiDistfileDownloader.DOWNLOAD_PARTIAL_DIRECTORY_PREFIX + "0")
+                    .resolve("image.raw.part");
             assertTrue(!Files.exists(partial) || Files.size(partial) <= expected.length);
         }
     }
@@ -400,6 +981,86 @@ public final class RuyiDistfileDownloaderTest {
         assertEquals(
                 target,
                 new RuyiDistfileDownloader().download(distfile, temporaryDirectory, NO_PROGRESS));
+    }
+
+    /// Isolates resume data even when declaration spellings are canonically equivalent.
+    @Test
+    public void isolatesResumeNameFromUnicodeEquivalentArchive(@TempDir Path directory) throws Exception {
+        Path version = Files.createDirectories(directory.resolve("version"));
+        RuyiDistfile candidate = new RuyiDistfile(
+                "cafe\u0301.raw", List.of(), null, Map.of(), false, false, null, 0, List.of(), "raw");
+        RuyiDistfile equivalent = new RuyiDistfile(
+                "caf\u00e9.raw.part", List.of(), null, Map.of(), false, false, null, 0, List.of(), "raw");
+        RuyiDistfile unrelated = new RuyiDistfile(
+                "other.raw.part", List.of(), null, Map.of(), false, false, null, 0, List.of(), "raw");
+
+        Path reserved = RuyiDistfileDownloader.partialPath(candidate, version, List.of(equivalent));
+        assertEquals(reserved, RuyiDistfileDownloader.partialPath(candidate, version, List.of(unrelated)));
+        assertEquals(version.resolve(RuyiDistfileDownloader.DOWNLOAD_PARTIAL_DIRECTORY_PREFIX + "0"),
+                reserved.getParent());
+        assertEquals("cafe\u0301.raw.part", reserved.getFileName().toString());
+    }
+
+    /// Appends to an exclusive partial without changing its file identity.
+    @Test
+    public void resumesExclusivePartialInPlace(@TempDir Path directory) throws Exception {
+        byte[] content = new byte[4096];
+        for (int index = 0; index < content.length; index++) {
+            content[index] = (byte) index;
+        }
+        Path partial = Files.write(resumeDirectory(directory).resolve("image.raw.part"), Arrays.copyOf(content, 1024));
+        @Nullable Object identity = Files.readAttributes(partial, java.nio.file.attribute.BasicFileAttributes.class)
+                .fileKey();
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            RuyiDistfile distfile = new RuyiDistfile("image.raw", List.of(server.uri("/image.raw")),
+                    (long) content.length, Map.of("sha256", sha256(content)), false, true, null, 0, List.of(), "raw");
+
+            Path result = new RuyiDistfileDownloader().download(distfile, directory, NO_PROGRESS);
+
+            assertArrayEquals(content, Files.readAllBytes(result));
+            assertEquals(List.of("bytes=1024-"), server.rangeRequests());
+            if (identity != null) {
+                assertEquals(identity, Files.readAttributes(result, java.nio.file.attribute.BasicFileAttributes.class)
+                        .fileKey());
+            }
+        }
+    }
+
+    /// Reuses the private hard link left by a previous interrupted resume.
+    @Test
+    public void reusesLeftoverResumeLinkWithoutCopyingPrefix(@TempDir Path directory) throws Exception {
+        byte[] content = new byte[4096];
+        Arrays.fill(content, (byte) 3);
+        Path partial = Files.write(resumeDirectory(directory).resolve("image.raw.part"), Arrays.copyOf(content, 1024));
+        Path staging = Files.createDirectory(resumeDirectory(directory).resolve(
+                RuyiDistfileDownloader.DOWNLOAD_PARTIAL_DIRECTORY_PREFIX + "leftover"));
+        try {
+            Files.createLink(staging.resolve("resume"), partial);
+        } catch (IOException | UnsupportedOperationException _) {
+            Assumptions.assumeTrue(false, "hard links are unavailable");
+        }
+        @Nullable Object identity = Files.readAttributes(partial, java.nio.file.attribute.BasicFileAttributes.class)
+                .fileKey();
+        try (TinyHttpServer server = new TinyHttpServer(content)) {
+            RuyiDistfile distfile = new RuyiDistfile("image.raw", List.of(server.uri("/image.raw")),
+                    (long) content.length, Map.of("sha256", sha256(content)), false, true, null, 0, List.of(), "raw");
+
+            Path result = new RuyiDistfileDownloader().download(distfile, directory, NO_PROGRESS);
+
+            assertArrayEquals(content, Files.readAllBytes(result));
+            assertEquals(List.of("bytes=1024-"), server.rangeRequests());
+            if (identity != null) {
+                assertEquals(identity, Files.readAttributes(result, java.nio.file.attribute.BasicFileAttributes.class)
+                        .fileKey());
+            }
+            assertFalse(Files.exists(staging));
+            assertPublishedWithEmptyResumeDirectory(result);
+        }
+    }
+
+    /// Creates the download version's isolated resume directory for a test fixture.
+    private static Path resumeDirectory(Path directory) throws IOException {
+        return Files.createDirectories(directory.resolve(RuyiDistfileDownloader.DOWNLOAD_PARTIAL_DIRECTORY_PREFIX + "0"));
     }
 
     /// Computes a SHA-256 digest for bytes.
